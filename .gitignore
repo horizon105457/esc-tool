@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.deb
+*.build
+*.buildinfo
+*.changes
+/debian/.debhelper/
+/debian/debhelper-build-stamp
+/debian/esc-tool/
+/debian/esc-tool.*.debhelper
+/debian/esc-tool.substvars
+/debian/files

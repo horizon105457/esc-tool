@@ -1,0 +1,10 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -Dm0755 esc-tool debian/esc-tool/usr/bin/esc-tool
+	sed -i '1c #!/usr/bin/python3' debian/esc-tool/usr/bin/esc-tool
+
+override_dh_auto_test:
+	PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest -v

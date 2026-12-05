@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Nonresident DroneCAN ESC maintenance over a preconfigured Linux SocketCAN link."""
+import argparse
+import base64
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import re
+import struct
+import sys
+import time
+import zlib
+
+import dronecan as dc
+
+P = dc.uavcan.protocol
+F = P.file
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def load_image(path):
+    data = path.read_bytes()
+    ext = path.suffix.lower()
+    if ext in (".amj", ".apj", ".px4"):
+        doc = json.loads(data)
+        data = base64.b64decode(doc["hex" if ext == ".amj" else "image"], validate=True)
+        if ext != ".amj":
+            data = zlib.decompress(data)
+    if ext in (".amj", ".hex"):
+        from intelhex import IntelHex
+        data = IntelHex(io.StringIO(data.decode("ascii"))).tobinarray().tobytes()
+    need(ext in (".bin", ".hex", ".amj", ".apj", ".px4"), "unsupported firmware format")
+    need(data, "empty firmware")
+    return data
+
+
+def union(v):
+    kind = dc.get_active_union_field(v)
+    if kind in (None, "empty"):
+        return None, None
+    value = getattr(v, kind)
+    if kind == "boolean_value":
+        value = bool(value)
+    elif kind == "string_value":
+        value = value.decode()
+    return kind, value
+
+
+def param(n, target, *, index=0, name="", update=None):
+    req = P.param.GetSet.Request(index=index, name=name)
+    if update is not None:
+        setattr(req.value, *update)
+    r = rpc(n, target, req)
+    if not r.name:
+        return None
+    kind, val = union(r.value)
+    return dict(name=r.name.decode(), type=kind, value=val, default=union(r.default_value)[1],
+                min=union(r.min_value)[1], max=union(r.max_value)[1])
+
+
+def rpc(n, target, msg, *, timeout=1.0, optional=False):
+    events = []
+    n.request(msg, target, events.append, timeout=timeout)
+    deadline = time.monotonic() + timeout + 0.1
+    while not events and time.monotonic() < deadline:
+        n.spin(0.05)
+    if events and events[0] is not None:
+        return events[0].response
+    if not optional:
+        raise TimeoutError("no service response; any requested write is unconfirmed")
+    return None
+
+
+def identity(r):
+    sw = r.software_version
+    return dict(uid=bytes(r.hardware_version.unique_id).hex(), name=r.name.decode(),
+                version=f"{sw.major}.{sw.minor}", mode=r.status.mode, uptime_s=r.status.uptime_sec,
+                commit=f"{sw.vcs_commit:08x}" if sw.optional_field_flags & 1 else None,
+                image_crc=f"{sw.image_crc:016x}" if sw.optional_field_flags & 2 else None)
+
+
+def require_uid(info, expected):
+    need(info["uid"] == expected, "ESC UID does not match")
+
+
+def typed_value(kind, value):
+    types = {"integer_value": int, "real_value": float, "boolean_value": bool, "string_value": str}
+    need(kind in types and (type(value) is types[kind] or kind == "real_value" and type(value) is int),
+         f"parameter requires {kind} as JSON")
+    if kind == "real_value":
+        need(math.isfinite(value), "real value must be finite")
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+    if kind == "integer_value":
+        need(-(1 << 63) <= value < (1 << 63), "parameter exceeds int64")
+    if kind == "string_value":
+        value = value.encode()
+        need(len(value) <= 128, "parameter exceeds 128 UTF-8 bytes")
+    return value
+
+
+def flash(n, args, data, digest, before):
+    target = args.node
+    # Seven ASCII bytes keep File.Read requests to two classic CAN frames, as in GUI Tool.
+    key = digest[:7]
+    next_offset = 0
+    last_offset = None
+    eof = False
+    started = False
+
+    def allowed(e):
+        return e.transfer.source_node_id == target and e.request.path.path.decode() == key
+
+    def get_info(e):
+        r = F.GetInfo.Response()
+        if allowed(e):
+            r.size = len(data)
+            r.entry_type.flags = r.entry_type.FLAG_FILE | r.entry_type.FLAG_READABLE
+        else:
+            r.error.value = r.error.NOT_FOUND
+        return r
+
+    def read(e):
+        nonlocal next_offset, last_offset, eof, started
+        r = F.Read.Response()
+        offset = e.request.offset
+        if not allowed(e):
+            r.error.value = r.error.NOT_FOUND
+        elif offset != last_offset and (eof or offset != next_offset):
+            r.error.value = r.error.INVALID_VALUE
+        else:
+            started = True
+            block = data[offset:offset + 256]
+            r.data = block
+            last_offset, next_offset = offset, offset + len(block)
+            eof = len(block) < 256
+        return r
+
+    def status(e):
+        nonlocal started
+        if (e.transfer.source_node_id == target and e.message.mode == P.NodeStatus().MODE_SOFTWARE_UPDATE
+                and e.message.health < P.NodeStatus().HEALTH_ERROR):
+            started = True
+
+    for dtype, fn in [(F.GetInfo, get_info), (F.Read, read), (P.NodeStatus, status)]:
+        n.add_handler(dtype, fn)
+    deadline = time.monotonic() + args.timeout
+    req = F.BeginFirmwareUpdate.Request(source_node_id=n.node_id,
+                                        image_file_remote_path=F.Path(path=key))
+    attempts = 0
+    for _ in range(4):
+        if started or time.monotonic() >= deadline:
+            break
+        attempts += 1
+        r = rpc(n, target, req, timeout=1.0, optional=True)
+        if r is not None:
+            need(r.error in (r.ERROR_OK, r.ERROR_IN_PROGRESS),
+                 f"ESC rejected firmware update (status {r.error})")
+            if r.error == r.ERROR_IN_PROGRESS:
+                break
+        until = min(deadline, time.monotonic() + 2)
+        while not started and time.monotonic() < until:
+            n.spin(0.05)
+    while not eof and time.monotonic() < deadline:
+        n.spin(0.05)
+    need(eof, f"firmware transfer unconfirmed; served {next_offset}/{len(data)} bytes; inspect ESC before retry")
+    while time.monotonic() < deadline:
+        r = rpc(n, target, P.GetNodeInfo.Request(), optional=True)
+        if r is None:
+            continue
+        after = identity(r)
+        if after["mode"] != P.NodeStatus().MODE_OPERATIONAL:
+            n.spin(0.2)
+            continue
+        require_uid(after, args.uid)
+        if args.expect_crc and after["image_crc"] != args.expect_crc:
+            n.spin(0.2)
+            continue
+        return dict(result="application_responded", node=target, bytes_served=next_offset,
+                    sha256=digest, begin_attempts=attempts, image_identity_verified=bool(args.expect_crc),
+                    before=before, after=after)
+    raise TimeoutError("transfer reached EOF but application identity was not confirmed")
+
+
+def hex_arg(n):
+    def convert(v):
+        v = v.lower()
+        if not re.fullmatch(f"[0-9a-f]{{{n}}}", v):
+            raise argparse.ArgumentTypeError(f"expected {n} hex digits")
+        return v
+    return convert
+
+
+def run(args):
+    need(1 <= args.local_id <= 127 and 1 <= args.node <= 127 and args.local_id != args.node,
+         "use distinct node IDs in 1..127")
+    need(re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", args.iface), "expected a SocketCAN interface name")
+    if args.command == "flash":
+        need(math.isfinite(args.timeout) and 10 <= args.timeout <= 900, "--timeout must be 10..900 seconds")
+        data = load_image(args.firmware)
+        digest = hashlib.sha256(data).hexdigest()
+        if args.sha256:
+            need(digest == args.sha256, "firmware payload SHA-256 mismatch")
+    n = dc.make_node(args.iface, node_id=args.local_id, bustype="socketcan")
+    try:
+        target, command = args.node, args.command
+        if command in ("info", "set", "save", "flash"):
+            before = identity(rpc(n, target, P.GetNodeInfo.Request()))
+            if command == "info":
+                return before
+            require_uid(before, args.uid)
+        if command == "params":
+            rows = []
+            for i in range(8192):
+                row = param(n, target, index=i)
+                if row is None:
+                    return rows
+                rows.append(row)
+            raise ValueError("parameter enumeration did not terminate")
+        if command in ("get", "set"):
+            need(1 <= len(args.name.encode()) <= 92, "parameter name must fit 1..92 bytes")
+            row = param(n, target, name=args.name)
+            need(row and row["name"] == args.name, "parameter not found")
+            if command == "get":
+                return row
+            value = json.loads(args.value)
+            wire = typed_value(row["type"], value)
+            written = param(n, target, name=args.name, update=(row["type"], wire))
+            after = param(n, target, name=args.name)
+            def matches(r):
+                return (r and r["name"] == args.name and r["type"] == row["type"]
+                        and (r["value"] == wire if row["type"] == "real_value"
+                             else r["value"] == value))
+            need(matches(written) and matches(after), "parameter write was not confirmed by readback")
+            return after
+        if command == "save":
+            req = P.param.ExecuteOpcode.Request()
+            req.opcode = req.OPCODE_SAVE
+            need(rpc(n, target, req).ok, "ESC rejected parameter save")
+            return dict(save_acknowledged=True)
+        return flash(n, args, data, digest, before)
+    finally:
+        n.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--iface", default="can0")
+    p.add_argument("--local-id", required=True, type=int)
+    p.add_argument("--node", required=True, type=int)
+    sub = p.add_subparsers(dest="command", required=True)
+    for command in ("info", "params", "get", "set", "save", "flash"):
+        s = sub.add_parser(command)
+        if command in ("get", "set"):
+            s.add_argument("name")
+        if command == "set":
+            s.add_argument("value", help="JSON scalar")
+        if command in ("set", "save", "flash"):
+            s.add_argument("--uid", type=hex_arg(32), required=True)
+            s.add_argument("--apply", action="store_true", required=True)
+        if command == "flash":
+            s.add_argument("firmware", type=Path)
+            s.add_argument("--sha256", type=hex_arg(64), help="SHA-256 of served binary payload")
+            s.add_argument("--expect-crc", type=hex_arg(16), help="expected post-update DroneCAN image CRC")
+            s.add_argument("--timeout", type=float, default=90)
+    args = p.parse_args()
+    try:
+        print(json.dumps(run(args), ensure_ascii=False, allow_nan=False))
+        return 0
+    except Exception as e:
+        print(json.dumps(dict(error=str(e), type=type(e).__name__), ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
